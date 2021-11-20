@@ -13,7 +13,7 @@ from misoc.interconnect import csr
 
 
 _layout = [
-    ("adr",             30, DIR_M_TO_S),
+    ("adr",    "adr_width", DIR_M_TO_S),
     ("dat_w", "data_width", DIR_M_TO_S),
     ("dat_r", "data_width", DIR_S_TO_M),
     ("sel",    "sel_width", DIR_M_TO_S),
@@ -28,14 +28,15 @@ _layout = [
 
 
 class Interface(Record):
-    def __init__(self, data_width=32):
+    def __init__(self, data_width=32, adr_width=30):
         Record.__init__(self, set_layout_parameters(_layout,
+            adr_width=adr_width,
             data_width=data_width,
             sel_width=data_width//8))
 
     @staticmethod
     def like(other):
-        return Interface(len(other.dat_w))
+        return Interface(len(other.dat_w), len(other.adr))
 
     def _do_transaction(self):
         yield self.cyc.eq(1)
@@ -135,8 +136,8 @@ class Decoder(Module):
 
 
 class InterconnectShared(Module):
-    def __init__(self, masters, slaves, register=False):
-        shared = Interface()
+    def __init__(self, masters, slaves, register=False, dw=32):
+        shared = Interface(data_width=dw, adr_width=32-log2_int(dw//8))
         self.submodules += Arbiter(masters, shared)
         self.submodules += Decoder(shared, slaves, register)
 
@@ -612,9 +613,9 @@ class Cache(Module):
 
 
 class SRAM(Module):
-    def __init__(self, mem_or_size, read_only=False, init=None, bus=None):
+    def __init__(self, mem_or_size, read_only=False, init=None, bus=None, data_width=32):
         if bus is None:
-            bus = Interface()
+            bus = Interface(data_width=data_width, adr_width=32-log2_int(data_width//8))
         self.bus = bus
         bus_data_width = len(self.bus.dat_r)
         if isinstance(mem_or_size, Memory):
@@ -631,7 +632,7 @@ class SRAM(Module):
         # generate write enable signal
         if not read_only:
             self.comb += [port.we[i].eq(self.bus.cyc & self.bus.stb & self.bus.we & self.bus.sel[i])
-                for i in range(4)]
+                for i in range(bus_data_width//8)] # A granularity of 8 in 64-bits data bus would reuslt in 8 bytes, 8 WEs
         # address and data
         self.comb += [
             port.adr.eq(self.bus.adr[:len(port.adr)]),
@@ -653,7 +654,6 @@ class CSRBank(csr.GenericBank):
         self.bus = bus
 
         ###
-
         csr.GenericBank.__init__(self, description, len(self.bus.dat_w))
 
         for i, c in enumerate(self.simple_csrs):

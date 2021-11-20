@@ -78,13 +78,16 @@ class Builder:
         for name in misoc_extra_software_packages:
             self.add_software_package(name)
 
-    def add_software_package(self, name, src_dir=None):
+    def add_software_package(self, name, src_dir=None, cpu_type=None):
         if src_dir is None:
             src_dir = os.path.join(misoc_directory, "software", name)
-        self.software_packages.append((name, src_dir))
+        if cpu_type is None:
+            cpu_type = self.soc.cpu_type
+        self.software_packages.append((name, src_dir, cpu_type))
 
     def generate_includes(self):
         cpu_type = self.soc.cpu_type
+        cpu_dw_bytes = self.soc.cpu_dw//8
         memory_regions = self.soc.get_memory_regions()
         memory_groups = self.soc.get_memory_groups()
         flash_boot_address = getattr(self.soc, "flash_boot_address", None)
@@ -103,12 +106,19 @@ class Builder:
         with WriteGenerated(generated_dir, "variables.mak") as f:
             def define(k, v):
                 f.write("{}={}\n".format(k, _makefile_escape(v)))
-            for k, v in cpu_interface.get_cpu_mak(cpu_type):
-                define(k, v)
+
+            # Find the list of required CPUs for building the software
+            cpu_types = set([cpu_type for _, _, cpu_type in self.software_packages])
+            for cpu_type in cpu_types:
+                f.write("ifeq ($(CPU),{})\n".format(cpu_type))
+                for k, v in cpu_interface.get_cpu_mak(cpu_type):
+                    define(k, v)
+                f.write("endif\n")
+
             define("MISOC_DIRECTORY", misoc_directory)
             define("BUILDINC_DIRECTORY", buildinc_dir)
             f.write("export BUILDINC_DIRECTORY\n")
-            for name, src_dir in self.software_packages:
+            for name, src_dir, _ in self.software_packages:
                 define(name.upper() + "_DIRECTORY", src_dir)
 
         with WriteGenerated(generated_dir, "output_format.ld") as f:
@@ -119,12 +129,12 @@ class Builder:
         with WriteGenerated(generated_dir, "mem.h") as f:
             f.write(cpu_interface.get_mem_header(memory_regions, flash_boot_address))
         with WriteGenerated(generated_dir, "csr.h") as f:
-            f.write(cpu_interface.get_csr_header(csr_regions, constants))
+            f.write(cpu_interface.get_csr_header(csr_regions, constants, cpu_dw_bytes))
 
         with WriteGenerated(generated_dir, "mem.rs") as f:
             f.write(cpu_interface.get_mem_rust(memory_regions, memory_groups, flash_boot_address))
         with WriteGenerated(generated_dir, "csr.rs") as f:
-            f.write(cpu_interface.get_csr_rust(csr_regions, csr_groups, constants))
+            f.write(cpu_interface.get_csr_rust(csr_regions, csr_groups, constants, cpu_dw_bytes))
         with WriteGenerated(generated_dir, "rust-cfg") as f:
             f.write(cpu_interface.get_rust_cfg(csr_regions, constants))
 
@@ -136,14 +146,14 @@ class Builder:
 
         if self.csr_csv is not None:
             with open(self.csr_csv, "w") as f:
-                f.write(cpu_interface.get_csr_csv(csr_regions))
+                f.write(cpu_interface.get_csr_csv(csr_regions, cpu_dw_bytes))
 
     def generate_software(self):
         software_dir = os.path.join(self.output_dir, "software")
         with open(os.path.join(software_dir, "Makefile"), "w") as top_makefile:
             top_makefile.write("software:\n")
 
-            for name, src_dir in self.software_packages:
+            for name, src_dir, cpu_type in self.software_packages:
                 dst_dir = os.path.join(software_dir, name)
                 os.makedirs(dst_dir, exist_ok=True)
                 src = os.path.join(src_dir, "Makefile")
@@ -154,9 +164,9 @@ class Builder:
                     except FileNotFoundError:
                         pass
                     os.symlink(src, dst)
-                    top_makefile.write("\tmake -C {}\n".format(dst_dir))
+                    top_makefile.write("\tmake -C {} CPU={}\n".format(dst_dir, cpu_type))
                 else:
-                    top_makefile.write("\tmake -C {} -f {}\n".format(dst_dir, src))
+                    top_makefile.write("\tmake -C {} -f {} CPU={}\n".format(dst_dir, src, cpu_type))
 
         if self.compile_software:
             cmd = ["make", "-C", software_dir]
@@ -166,14 +176,16 @@ class Builder:
         if self.soc.integrated_rom_size:
             bios_file = os.path.join(self.output_dir, "software", "bios",
                                      "bios.bin")
-            unpack_endian = ">I" if self.soc.cpu_type != "vexriscv" else "<I"
+            unpack_endian = "<" if self.soc.cpu.endianness == "little" else ">"
+            unpack_size = self.soc.cpu_dw // 8
+            unpack_type = "I" if unpack_size == 4 else "Q"
             with open(bios_file, "rb") as boot_file:
                 boot_data = []
                 while True:
-                    w = boot_file.read(4)
+                    w = boot_file.read(unpack_size)
                     if not w:
                         break
-                    boot_data.append(struct.unpack(unpack_endian, w)[0])
+                    boot_data.append(struct.unpack(unpack_endian + unpack_type, w)[0])
             self.soc.rom.mem.init = boot_data
 
     def build(self):

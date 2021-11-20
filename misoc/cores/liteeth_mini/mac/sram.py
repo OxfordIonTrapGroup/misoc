@@ -6,12 +6,39 @@ from misoc.interconnect import stream
 from misoc.cores.liteeth_mini.common import eth_phy_layout, eth_mtu
 
 
+class LastBEDecoder(Module):
+    def __init__(self, dw, endianness, last_be):
+        assert endianness in ["big", "little"], "endianness must be either big or litte!"
+        assert dw % 8 == 0, "dw must be evenly divisible by 8!"
+
+        bytes = dw // 8
+
+        # Decoded needs to be able to represent a count from 0 up to
+        # and including `bytes`, as a single bus transfer can hold 0
+        # up to (inclusive) `bytes` octets. Thus add 1 prior to taking
+        # the log2. This will round up.
+        self.decoded = Signal(log2_int(bytes + 1, need_pow2=False))
+
+        if endianness == "big":
+            cases = {
+                **{(1 << (bytes - b)): self.decoded.eq(b) for b in range(1, bytes)},
+                "default": self.decoded.eq(bytes),
+            }
+        elif endianness == "little":
+            cases = {
+                **{(1 << (b - 1)): self.decoded.eq(b) for b in range(1, bytes)},
+                "default": self.decoded.eq(bytes),
+            }
+
+        self.comb += Case(last_be, cases)
+
+
 class LiteEthMACSRAMWriter(Module, AutoCSR):
     def __init__(self, dw, depth, nslots=2, endianness="big"):
         self.sink = sink = stream.Endpoint(eth_phy_layout(dw))
 
         slotbits = max(log2_int(nslots), 1)
-        lengthbits = 32
+        lengthbits = bits_for(depth * dw//8)
 
         self._slot = CSRStatus(slotbits)
         self._length = CSRStatus(lengthbits)
@@ -28,29 +55,9 @@ class LiteEthMACSRAMWriter(Module, AutoCSR):
         sink.ack.reset = 1
 
         # length computation
-        increment = Signal(3)
-        if endianness == "big":
-            self.comb += \
-                If(sink.last_be[3],
-                    increment.eq(1)
-                ).Elif(sink.last_be[2],
-                    increment.eq(2)
-                ).Elif(sink.last_be[1],
-                    increment.eq(3)
-                ).Else(
-                    increment.eq(4)
-                )
-        else:
-            self.comb += \
-                If(sink.last_be[0],
-                    increment.eq(1)
-                ).Elif(sink.last_be[1],
-                    increment.eq(2)
-                ).Elif(sink.last_be[2],
-                    increment.eq(3)
-                ).Else(
-                    increment.eq(4)
-                )
+        last_be_dec = LastBEDecoder(dw, endianness, sink.last_be)
+        self.submodules += last_be_dec
+        increment = last_be_dec.decoded
 
         counter = Signal(lengthbits)
         counter_reset = Signal()
@@ -142,7 +149,7 @@ class LiteEthMACSRAMWriter(Module, AutoCSR):
         cases = {}
         for n, port in enumerate(ports):
             cases[n] = [
-                ports[n].adr.eq(counter[2:]),
+                ports[n].adr.eq(counter[log2_int(dw // 8):]),
                 ports[n].dat_w.eq(sink.data),
                 If(sink.stb & ongoing,
                     ports[n].we.eq(0xf)
@@ -151,12 +158,34 @@ class LiteEthMACSRAMWriter(Module, AutoCSR):
         self.comb += Case(slot, cases)
 
 
+class LastBEEncoder(Module):
+    def __init__(self, dw, endianness, length_lsb):
+        assert endianness in ["big", "little"], "endianness must be either big or litte!"
+        assert dw % 8 == 0, "dw must be evenly divisible by 8!"
+        bytes = dw // 8
+
+        self.encoded = Signal(bytes)
+
+        if endianness == "big":
+            cases = {
+                b: self.encoded.eq(1 << (bytes - b)) for b in range(1, bytes)
+            }
+            cases["default"] = self.encoded.eq(1)
+        elif endianness == "little":
+            cases = {
+                b: self.encoded.eq(1 << (b - 1)) for b in range(1, bytes)
+            }
+            cases["default"] = self.encoded.eq(1 << (bytes - 1))
+
+        self.comb += Case(length_lsb, cases)
+
+
 class LiteEthMACSRAMReader(Module, AutoCSR):
     def __init__(self, dw, depth, nslots=2, endianness="big"):
         self.source = source = stream.Endpoint(eth_phy_layout(dw))
 
         slotbits = max(log2_int(nslots), 1)
-        lengthbits = bits_for(depth*4)  # length in bytes
+        lengthbits = bits_for(depth * (dw // 8))  # length in bytes
         self.lengthbits = lengthbits
 
         self._start = CSR()
@@ -188,7 +217,7 @@ class LiteEthMACSRAMReader(Module, AutoCSR):
             If(counter_reset,
                 counter.eq(0)
             ).Elif(counter_ce,
-                counter.eq(counter + 4)
+                counter.eq(counter + (dw // 8))
             )
 
 
@@ -212,35 +241,13 @@ class LiteEthMACSRAMReader(Module, AutoCSR):
                 NextState("END"),
             )
         )
-        length_lsb = fifo.source.length[0:2]
-        if endianness == "big":
-            self.comb += [
-                If(last,
-                    If(length_lsb == 3,
-                        source.last_be.eq(0b0010)
-                    ).Elif(length_lsb == 2,
-                        source.last_be.eq(0b0100)
-                    ).Elif(length_lsb == 1,
-                        source.last_be.eq(0b1000)
-                    ).Else(
-                        source.last_be.eq(0b0001)
-                    )
-                )
-            ]
-        else:
-            self.comb += [
-                If(last,
-                    If(length_lsb == 3,
-                        source.last_be.eq(0b0100)
-                    ).Elif(length_lsb == 2,
-                        source.last_be.eq(0b0010)
-                    ).Elif(length_lsb == 1,
-                        source.last_be.eq(0b0001)
-                    ).Else(
-                        source.last_be.eq(0b1000)
-                    )
-                )
-            ]
+        length_lsb = fifo.source.length[0:log2_int(dw // 8)]
+        last_be_enc = LastBEEncoder(dw, endianness, length_lsb)
+        self.submodules += last_be_enc
+        self.comb += [
+            If(last,
+                source.last_be.eq(last_be_enc.encoded))
+        ]
         fsm.act("SEND",
             source.stb.eq(1),
             source.eop.eq(last),
@@ -256,7 +263,7 @@ class LiteEthMACSRAMReader(Module, AutoCSR):
         )
 
         # last computation
-        self.comb += last.eq((counter + 4) >= fifo.source.length)
+        self.comb += last.eq((counter + (dw // 8)) >= fifo.source.length)
         self.sync += last_d.eq(last)
 
         # memory
@@ -272,7 +279,7 @@ class LiteEthMACSRAMReader(Module, AutoCSR):
 
         cases = {}
         for n, port in enumerate(ports):
-            self.comb += ports[n].adr.eq(counter[2:])
+            self.comb += ports[n].adr.eq(counter[log2_int(dw // 8):])
             cases[n] = [source.data.eq(port.dat_r)]
         self.comb += Case(rd_slot, cases)
 

@@ -6,13 +6,21 @@ from misoc.interconnect import wishbone
 
 
 class VexRiscv(Module):
-    def __init__(self, platform, cpu_reset_address):
-        self.ibus = i = wishbone.Interface()
-        self.dbus = d = wishbone.Interface()
+    def __init__(self, platform, cpu_reset_address, variant="VexRiscv_IMA"):
+        cpu_dw = {
+            "VexRiscv_G"        : 64,
+            "VexRiscv_IMA"      : 32,
+            "VexRiscv_IMA_wide" : 64
+        }[variant]
+        adr_width = 32-log2_int(cpu_dw//8)
+
+        self.ibus = i = wishbone.Interface(data_width=cpu_dw, adr_width=adr_width)
+        self.dbus = d = wishbone.Interface(data_width=cpu_dw, adr_width=adr_width)
+        self.endianness = "little"
 
         self.interrupt = Signal(32)
 
-        self.specials += Instance("VexRiscv",
+        self.specials += Instance(variant,
                                   i_clk=ClockSignal(),
                                   i_reset=ResetSignal(),
 
@@ -46,4 +54,4 @@ class VexRiscv(Module):
 
         # add Verilog sources
         vdir = os.path.join(os.path.abspath(os.path.dirname(__file__)), "verilog")
-        platform.add_source(os.path.join(vdir, "VexRiscv_IMA.v"))
+        platform.add_source(os.path.join(vdir, variant+".v"))

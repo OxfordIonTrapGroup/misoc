@@ -19,6 +19,7 @@ class SoCCore(Module):
     }
     def __init__(self, platform, clk_freq,
                 cpu_type="lm32", cpu_reset_address=0x00000000,
+                cpu_bus_width=32,
                 integrated_rom_size=0,
                 integrated_sram_size=4096,
                 integrated_main_ram_size=16*1024,
@@ -44,15 +45,11 @@ class SoCCore(Module):
 
         self.shadow_base = shadow_base
 
-        self.csr_data_width = csr_data_width
-        self.csr_address_width = csr_address_width
-
         self._memory_regions = []  # list of (name, origin, length)
         self._csr_regions = []  # list of (name, origin, busword, csr_list/Memory)
         self._constants = []  # list of (name, value)
 
         self._wb_masters = []
-        self._wb_slaves = WishboneSlaveManager(self.shadow_base)
 
         self.config = dict()
 
@@ -66,34 +63,52 @@ class SoCCore(Module):
         self._csr_groups = []  # list of (group_name, (group_member0, group_member1, ...))
         self.interrupt_devices = []
 
-        if cpu_type == "lm32":
+        if cpu_type == "lm32" and cpu_bus_width == 32:
             self.submodules.cpu = lm32.LM32(platform, self.cpu_reset_address)
-        elif cpu_type == "or1k":
+        elif cpu_type == "or1k" and cpu_bus_width == 32:
             self.submodules.cpu = mor1kx.MOR1KX(platform,
                     OPTION_RESET_PC=self.cpu_reset_address)
-        elif cpu_type == "vexriscv":
-            self.submodules.cpu = vexriscv.VexRiscv(platform, self.cpu_reset_address)
+        elif cpu_type == "vexriscv" and cpu_bus_width in (32, 64):
+            if cpu_bus_width == 32:
+                self.submodules.cpu = vexriscv.VexRiscv(platform,
+                        self.cpu_reset_address, variant="VexRiscv_IMA")
+            else:
+                self.submodules.cpu = vexriscv.VexRiscv(platform,
+                        self.cpu_reset_address, variant="VexRiscv_IMA_wide")
+        elif cpu_type == "vexriscv-g" and cpu_bus_width == 64:
+            assert(cpu_bus_width == 64)
+            self.submodules.cpu = vexriscv.VexRiscv(platform,
+                    self.cpu_reset_address, variant="VexRiscv_G")
         else:
-            raise ValueError("Unsupported CPU type: {}".format(cpu_type))
+            raise ValueError("Unsupported CPU type: {}; Bus width: {}".format(cpu_type, cpu_bus_width))
         self.add_wb_master(self.cpu.ibus)
         self.add_wb_master(self.cpu.dbus)
 
+        self.cpu_dw = len(self.cpu.dbus.dat_w)
+        assert(self.cpu_dw, cpu_bus_width)
+        self.config["DATA_WIDTH_BYTES"] = self.cpu_dw//8
+
+        self.csr_data_width = csr_data_width
+        self.csr_address_width = csr_address_width
+
+        self._wb_slaves = WishboneSlaveManager(self.shadow_base, dw=self.cpu_dw)
+
         if integrated_rom_size:
-            self.submodules.rom = wishbone.SRAM(integrated_rom_size, read_only=True)
+            self.submodules.rom = wishbone.SRAM(integrated_rom_size, read_only=True, data_width=self.cpu_dw)
             self.register_rom(self.rom.bus, integrated_rom_size)
 
         if integrated_sram_size:
-            self.submodules.sram = wishbone.SRAM(integrated_sram_size)
+            self.submodules.sram = wishbone.SRAM(integrated_sram_size, data_width=self.cpu_dw)
             self.register_mem("sram", self.mem_map["sram"], integrated_sram_size, self.sram.bus)
 
         # Main Ram can be used when no external SDRAM is present, and use SDRAM mapping.
         if integrated_main_ram_size:
-            self.submodules.main_ram = wishbone.SRAM(integrated_main_ram_size)
+            self.submodules.main_ram = wishbone.SRAM(integrated_main_ram_size, data_width=self.cpu_dw)
             self.register_mem("main_ram", self.mem_map["main_ram"], integrated_main_ram_size, self.main_ram.bus)
 
         self.submodules.wishbone2csr = wishbone2csr.WB2CSR(
-            bus_csr=csr_bus.Interface(csr_data_width, csr_address_width))
-        self.register_mem("csr", self.mem_map["csr"], 4*2**csr_address_width, self.wishbone2csr.wishbone)
+            bus_csr=csr_bus.Interface(self.csr_data_width, self.csr_address_width), wb_bus_dw=self.cpu_dw)
+        self.register_mem("csr", self.mem_map["csr"], (self.cpu_dw//8)*2**self.csr_address_width, self.wishbone2csr.wishbone)
 
         if with_uart:
             self.submodules.uart_phy = uart.RS232PHY(platform.request("serial"), clk_freq, uart_baudrate)
@@ -181,12 +196,13 @@ class SoCCore(Module):
 
         # Wishbone
         self.submodules.wishbonecon = wishbone.InterconnectShared(self._wb_masters,
-            self._wb_slaves.get_interconnect_slaves(), register=True)
+            self._wb_slaves.get_interconnect_slaves(), register=True, dw=self.cpu_dw)
 
         # CSR
         self.submodules.csrbankarray = csr_bus.CSRBankArray(self,
             self.get_csr_dev_address,
-            data_width=self.csr_data_width, address_width=self.csr_address_width)
+            data_width=self.csr_data_width, address_width=self.csr_address_width,
+            align_bits=log2_int(self.cpu_dw//8))
         self.submodules.csrcon = csr_bus.Interconnect(
             self.wishbone2csr.csr, self.csrbankarray.get_buses())
         for name, csrs, mapaddr, rmap in self.csrbankarray.banks:
@@ -208,7 +224,9 @@ class SoCCore(Module):
 
 def soc_core_args(parser):
     parser.add_argument("--cpu-type", default=None,
-                        help="select CPU: lm32, or1k")
+                        help="select CPU: lm32, or1k, vexriscv, vexriscv-g")
+    parser.add_argument("--cpu-bus-width", default=None, type=int,
+                        help="width of CPU IBus/DBus in bits: 32 or 64")
     parser.add_argument("--integrated-rom-size", default=None, type=int,
                         help="size/enable the integrated (BIOS) ROM")
     parser.add_argument("--integrated-main-ram-size", default=None, type=int,
@@ -217,7 +235,7 @@ def soc_core_args(parser):
 
 def soc_core_argdict(args):
     r = dict()
-    for a in "cpu_type", "integrated_rom_size", "integrated_main_ram_size":
+    for a in "cpu_type", "cpu_bus_width", "integrated_rom_size", "integrated_main_ram_size":
         arg = getattr(args, a)
         if arg is not None:
             r[a] = arg

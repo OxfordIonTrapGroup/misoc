@@ -275,12 +275,19 @@ class CSRStorage(_CompoundCSR):
                 self.sync += If(sc.re, self.storage_full[lo:hi].eq(sc.r))
         self.sync += self.re.eq(sc.re)
 
+    def _clear_alignment_bits(self, value):
+        return (value >> self.alignment_bits) << self.alignment_bits
+
     def read(self):
         """Read method for simulation."""
-        return (yield self.storage) << self.alignment_bits
+        # Prefer storage_full to storage to handle write_from_dev=True writes even
+        # without a CSR bank bank being set up that includes the CSRs in the module
+        # hierarchy.
+        return self._clear_alignment_bits((yield self.storage_full))
 
     def write(self, value):
         """Write method for simulation."""
+        yield self.storage_full.eq(value)
         yield self.storage.eq(value >> self.alignment_bits)
         yield self.re.eq(1)
         yield

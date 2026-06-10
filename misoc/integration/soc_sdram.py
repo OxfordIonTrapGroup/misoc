@@ -42,7 +42,7 @@ class SoCSDRAM(SoCCore):
         This can only be called after ``register_sdram``.
         """
         if isinstance(self.sdram_controller, minicon.Minicon):
-            bus = wishbone.Interface(len(self.sdram_controller.bus.dat_w), adr_width=32-log2_int(self.cpu_dw//8))
+            bus = wishbone.Interface(len(self.sdram_controller.bus.dat_w), adr_width=len(self.sdram_controller.bus.adr))
             self._native_sdram_ifs.append(bus)
             return bus
         else:
@@ -74,8 +74,9 @@ class SoCSDRAM(SoCCore):
 
         # create controller
         if sdram_controller_type == "minicon":
+            native_dat_width = phy.settings.dfi_databits * phy.settings.nphases
             self.submodules.sdram_controller = minicon.Minicon(
-                phy.settings, geom_settings, timing_settings, adr_width=32-log2_int(self.cpu_dw//8))
+                phy.settings, geom_settings, timing_settings, adr_width=32-log2_int(native_dat_width//8))
             self._native_sdram_ifs = []
 
             bridge_if = self.get_native_sdram_if()
